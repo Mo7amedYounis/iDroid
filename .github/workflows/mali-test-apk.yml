@@ -1,0 +1,84 @@
+name: Build Mali-G57 Test APK
+
+on:
+  workflow_dispatch:
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  build-mali-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup NDK and tools
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - name: Cache Rust and GPU sources
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: mali-gpu-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: mali-gpu-
+
+      - name: Fetch GPU sources and apply patches
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: Build patched GPU library and host
+        run: |
+          scripts/build-gpu.sh lib
+          scripts/build-gpu.sh host
+
+      - name: Repack and sign latest iDroid-beta.apk
+        run: |
+          set -euo pipefail
+          mkdir -p build/repack/lib/arm64-v8a out
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" -o build/repack/lib/arm64-v8a/libgpuhost.so build/gpu/host/bin/gpu-host
+          "$STRIP" -o build/repack/lib/arm64-v8a/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
+          "$STRIP" -o build/repack/lib/arm64-v8a/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+
+          curl -fL -o build/repack/base.apk \
+            https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+
+          zip -q -d build/repack/base.apk 'META-INF/*' || true
+          (cd build/repack && zip -q base.apk \
+            lib/arm64-v8a/libgpuhost.so \
+            lib/arm64-v8a/libreims_vgpu.so \
+            lib/arm64-v8a/libreims_vgpu_compile.so)
+
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/zipalign" -f 4 build/repack/base.apk build/repack/aligned.apk
+
+          KS=build/repack/debug.keystore
+          keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+            -alias debug -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=iDroid Mali Test" >/dev/null 2>&1
+
+          "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+            --out out/iDroid-mali-g57-test.apk build/repack/aligned.apk
+          ls -lh out/iDroid-mali-g57-test.apk
+
+      - name: Upload Test APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: iDroid-mali-g57-test
+          path: out/iDroid-mali-g57-test.apk
+          if-no-files-found: error
