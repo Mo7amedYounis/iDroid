@@ -1,6 +1,9 @@
 name: Build Mali-G57 Test APK
 
 on:
+  push:
+    branches:
+      - 'gpu/**'
   workflow_dispatch:
 
 env:
@@ -36,7 +39,10 @@ jobs:
 
       - name: Fetch GPU sources and apply patches
         run: |
-          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          if ! scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          fi
           cd work/src/reims-vgpu
           rustup toolchain install
           rustup target add aarch64-linux-android
