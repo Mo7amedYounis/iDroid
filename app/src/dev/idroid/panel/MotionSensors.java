@@ -55,6 +55,8 @@ final class MotionSensors implements SensorEventListener {
     private int appliedCompassUs;
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
+    private final Object postLock = new Object();
+    private boolean closed;
     private final DisplayManager.DisplayListener displayListener;
     private final Runnable applyCompassRate = () -> applyCompassMotionRate(micros[COMPASS_MOTION]);
     // Read and written on `handler` only.
@@ -84,7 +86,7 @@ final class MotionSensors implements SensorEventListener {
             @Override public void onDisplayChanged(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
         };
         if (displayManager != null) displayManager.registerDisplayListener(displayListener, handler);
-        handler.post(() -> cachedPortraitRotation = readPortraitSensorRotation());
+        post(() -> cachedPortraitRotation = readPortraitSensorRotation());
     }
 
     private Sensor first(int type, int otherwise) {
@@ -92,9 +94,23 @@ final class MotionSensors implements SensorEventListener {
         return s != null ? s : manager.getDefaultSensor(otherwise);
     }
 
+    private void post(Runnable r) {
+        synchronized (postLock) {
+            if (closed) return;
+            handler.post(r);
+        }
+    }
+
+    private void postDelayed(Runnable r, long delayMs) {
+        synchronized (postLock) {
+            if (closed) return;
+            handler.postDelayed(r, delayMs);
+        }
+    }
+
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     void rate(int sensor, int us) {
-        handler.post(() -> rateOnHandler(sensor, us));
+        post(() -> rateOnHandler(sensor, us));
     }
 
     private void rateOnHandler(int sensor, int us) {
@@ -120,7 +136,7 @@ final class MotionSensors implements SensorEventListener {
             if (us == 0 || appliedCompassUs == 0 || us <= appliedCompassUs) {
                 applyCompassMotionRate(us);
             } else {
-                handler.postDelayed(applyCompassRate, RATE_STEPDOWN_DEBOUNCE_MS);
+                postDelayed(applyCompassRate, RATE_STEPDOWN_DEBOUNCE_MS);
             }
         } else if (sensor == ORIENTATION) {
             if (micros[sensor] != 0 && gravity != null) manager.unregisterListener(orientation, gravity);
@@ -185,12 +201,12 @@ final class MotionSensors implements SensorEventListener {
 
     /** Refresh cached portrait sensor rotation (e.g. when the activity moves between displays). */
     void refreshDisplayRotation() {
-        handler.post(() -> cachedPortraitRotation = readPortraitSensorRotation());
+        post(() -> cachedPortraitRotation = readPortraitSensorRotation());
     }
 
     /** All off: the link is gone (a new one says again what it wants). */
     void off() {
-        handler.post(this::offOnHandler);
+        post(this::offOnHandler);
     }
 
     private void offOnHandler() {
@@ -215,7 +231,11 @@ final class MotionSensors implements SensorEventListener {
     }
 
     void quit() {
-        off();
+        synchronized (postLock) {
+            if (closed) return;
+            closed = true;
+            handler.post(this::offOnHandler);
+        }
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         thread.quitSafely();
     }
@@ -290,9 +310,9 @@ final class MotionSensors implements SensorEventListener {
         };
         private final MotionAxes.MotionPacer.Callback pacerCallback = new MotionAxes.MotionPacer.Callback() {
             @Override public void emit(long ns, float[] q, float[] acceleration) { send(ns, q, acceleration); }
-            @Override public void scheduleFlush(long delayMs) { handler.postDelayed(flushPending, delayMs); }
+            @Override public void scheduleFlush(long delayMs) { postDelayed(flushPending, delayMs); }
             @Override public void cancelFlush() { handler.removeCallbacks(flushPending); }
-            @Override public void scheduleCoalesce(long delayMs) { handler.postDelayed(coalesceTimeout, delayMs); }
+            @Override public void scheduleCoalesce(long delayMs) { postDelayed(coalesceTimeout, delayMs); }
             @Override public void cancelCoalesce() { handler.removeCallbacks(coalesceTimeout); }
         };
 
@@ -486,7 +506,7 @@ final class MotionSensors implements SensorEventListener {
     };
 
     void refreshOrientation() {
-        handler.post(() -> {
+        post(() -> {
             if (gravity == null) {
                 if (micros[ORIENTATION] != 0) {
                     int cur = effectiveOrientation();
@@ -527,12 +547,12 @@ final class MotionSensors implements SensorEventListener {
 
     /** Seeds the kernel's cached host orientation (for copyEvent) without emitting a HID event. */
     void seedHostOrientation() {
-        handler.post(() -> link.sensor(0, ORIENTATION, effectiveOrientation(), 0, 1));
+        post(() -> link.sensor(0, ORIENTATION, effectiveOrientation(), 0, 1));
     }
 
     /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
     void setDisplayQuarterTurns(int q) {
-        handler.post(() -> setDisplayQuarterTurnsOnHandler(q));
+        post(() -> setDisplayQuarterTurnsOnHandler(q));
     }
 
     private void setDisplayQuarterTurnsOnHandler(int q) {
@@ -562,7 +582,14 @@ final class MotionSensors implements SensorEventListener {
      * SpringBoard pick up landscape on first boot without requiring a physical rotation.
      */
     void resyncOrientation() {
-        handler.post(this::resyncOrientationOnHandler);
+        resyncOrientation(null);
+    }
+
+    void resyncOrientation(Runnable afterDispatch) {
+        post(() -> {
+            resyncOrientationOnHandler();
+            if (afterDispatch != null) afterDispatch.run();
+        });
     }
 
     private void resyncOrientationOnHandler() {
@@ -582,7 +609,7 @@ final class MotionSensors implements SensorEventListener {
         link.sensor(0, ORIENTATION, displayOrientation, 0, 1);
         held = 1;
         link.sensor(System.nanoTime(), ORIENTATION, 1, 1, 0);
-        handler.postDelayed(pulseFollowup, 200);
+        postDelayed(pulseFollowup, 200);
     }
 
     private final SensorEventListener orientation = new SensorEventListener() {
